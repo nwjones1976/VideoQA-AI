@@ -1,0 +1,393 @@
+Alright — next step is to turn those **FFmpeg detector events** (freeze/black/silence) into **windowed features** and run a real **anomaly detection model** (unsupervised) like **Isolation Forest**, so you get:
+
+* an **anomaly score per 10s window**
+* “DEGRADED / SEVERE” state changes
+* a **likely-cause hint** (network-ish vs encoder-ish is harder from a file, but “content/encoder symptoms” is still useful)
+
+Below is a concrete implementation that extends what you already have.
+
+---
+
+## 1) Install the extra deps
+
+```bash
+pip install scikit-learn joblib
+```
+
+(You already have `numpy`.)
+
+---
+
+## 2) Add windowed feature extraction + IsolationForest
+
+Create a new file `qoe_ai.py`:
+
+```python
+import math
+from dataclasses import dataclass
+from typing import List, Dict, Any, Tuple, Optional
+
+import numpy as np
+from joblib import dump, load
+from sklearn.ensemble import IsolationForest
+
+
+@dataclass
+class QoEWindow:
+    start: float
+    end: float
+    features: Dict[str, float]
+    anomaly_score: float  # higher = more anomalous
+    is_anomaly: bool
+
+
+def _overlap(a0: float, a1: float, b0: float, b1: float) -> float:
+    return max(0.0, min(a1, b1) - max(a0, b0))
+
+
+def events_to_windows(
+    events: List[Dict[str, Any]],
+    duration: float,
+    window_s: float = 10.0,
+    hop_s: float = 10.0,
+) -> Tuple[np.ndarray, List[Tuple[float, float]], List[str]]:
+    """
+    Convert detector events into fixed-length feature vectors over rolling windows.
+
+    events: list of dicts like {"kind":"freeze","start":..., "end":..., "meta":{"duration":...}}
+    returns: X (n_windows x n_features), windows [(t0,t1)], feature_names
+    """
+    if duration <= 0:
+        raise ValueError("duration must be > 0")
+
+    # Normalize events and ensure end exists
+    norm = []
+    for e in events:
+        kind = e.get("kind")
+        s = float(e.get("start", 0.0))
+        end = e.get("end")
+        if end is None:
+            # if missing end, use duration from meta if present, else ignore
+            dur = float((e.get("meta") or {}).get("duration", 0.0))
+            end = s + dur if dur > 0 else s
+        end = float(end)
+        if end <= s:
+            continue
+        norm.append({"kind": kind, "start": s, "end": end})
+
+    kinds = ["freeze", "black", "silence"]
+
+    windows: List[Tuple[float, float]] = []
+    feats: List[List[float]] = []
+
+    t = 0.0
+    while t < duration:
+        w0 = t
+        w1 = min(duration, t + window_s)
+        windows.append((w0, w1))
+
+        # For each kind: total seconds in window, count of events touching window
+        row = []
+        for k in kinds:
+            total = 0.0
+            count = 0.0
+            for e in norm:
+                if e["kind"] != k:
+                    continue
+                ov = _overlap(e["start"], e["end"], w0, w1)
+                if ov > 0:
+                    total += ov
+                    count += 1.0
+            row.append(total)
+            row.append(count)
+
+        # Add simple “symptom density” features
+        wlen = max(1e-6, w1 - w0)
+        freeze_s = row[0]
+        black_s = row[2]
+        silence_s = row[4]
+
+        # percent of window affected
+        row.append(freeze_s / wlen)
+        row.append(black_s / wlen)
+        row.append(silence_s / wlen)
+
+        # combined impairment seconds & percent
+        impair_s = freeze_s + black_s + silence_s
+        row.append(impair_s)
+        row.append(impair_s / wlen)
+
+        feats.append(row)
+        t += hop_s
+
+    feature_names = [
+        "freeze_seconds", "freeze_count",
+        "black_seconds", "black_count",
+        "silence_seconds", "silence_count",
+        "freeze_pct", "black_pct", "silence_pct",
+        "impair_seconds", "impair_pct"
+    ]
+
+    X = np.array(feats, dtype=np.float32)
+    return X, windows, feature_names
+
+
+def train_isolation_forest(
+    X_train: np.ndarray,
+    contamination: float = 0.02,
+    random_state: int = 42,
+) -> IsolationForest:
+    """
+    Train unsupervised anomaly model.
+    contamination ~ expected fraction of anomalies in training (keep low).
+    """
+    model = IsolationForest(
+        n_estimators=300,
+        contamination=contamination,
+        random_state=random_state,
+        n_jobs=-1,
+    )
+    model.fit(X_train)
+    return model
+
+
+def save_model(model: IsolationForest, path: str):
+    dump(model, path)
+
+
+def load_model(path: str) -> IsolationForest:
+    return load(path)
+
+
+def score_windows(model: IsolationForest, X: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Returns:
+      anomaly_score: higher = more anomalous (we invert decision_function)
+      is_anomaly: boolean from model.predict
+    """
+    # decision_function: higher is "more normal"
+    normal_score = model.decision_function(X)
+    anomaly_score = -normal_score
+    is_anomaly = (model.predict(X) == -1)
+    return anomaly_score, is_anomaly
+
+
+def summarize_timeline(
+    windows: List[Tuple[float, float]],
+    anomaly_score: np.ndarray,
+    is_anomaly: np.ndarray,
+    top_k: int = 10,
+) -> Dict[str, Any]:
+    idx_sorted = np.argsort(-anomaly_score)  # descending
+    top = []
+    for i in idx_sorted[:top_k]:
+        top.append({
+            "start": float(windows[i][0]),
+            "end": float(windows[i][1]),
+            "anomaly_score": float(anomaly_score[i]),
+            "is_anomaly": bool(is_anomaly[i]),
+        })
+
+    # State-machine-ish: group consecutive anomaly windows
+    incidents = []
+    i = 0
+    while i < len(windows):
+        if not is_anomaly[i]:
+            i += 1
+            continue
+        start = windows[i][0]
+        max_score = float(anomaly_score[i])
+        j = i
+        while j + 1 < len(windows) and is_anomaly[j + 1] and math.isclose(windows[j][1], windows[j + 1][0], abs_tol=1e-6):
+            j += 1
+            max_score = max(max_score, float(anomaly_score[j]))
+        end = windows[j][1]
+        incidents.append({"start": float(start), "end": float(end), "max_anomaly_score": max_score})
+        i = j + 1
+
+    return {"top_windows": top, "incidents": incidents}
+```
+
+---
+
+## 3) Update your existing `.ts → report.json` script to output window-features
+
+In your existing script (the one that writes `report.json`), after you build `report`, add:
+
+```python
+from qoe_ai import events_to_windows
+```
+
+Then after `events = parse_detector_log(...)` and after you build `report`, add:
+
+```python
+# Build window features for later training/scoring
+X, win_ranges, feature_names = events_to_windows(
+    events=[asdict(e) for e in events],
+    duration=float(stt_info.get("duration", 0.0)),
+    window_s=10.0,
+    hop_s=10.0
+)
+
+report["window_features"] = {
+    "window_s": 10.0,
+    "hop_s": 10.0,
+    "feature_names": feature_names,
+    "windows": [{"start": float(a), "end": float(b), "x": X[i].tolist()} for i, (a, b) in enumerate(win_ranges)]
+}
+```
+
+Now every processed TS file has the training-ready feature vectors.
+
+---
+
+## 4) Train the model on “good” files
+
+Create `train_qoe_model.py`:
+
+```python
+import argparse
+import glob
+import json
+import os
+
+import numpy as np
+from qoe_ai import train_isolation_forest, save_model
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--reports_glob", required=True, help="Glob to report.json files from GOOD streams")
+    ap.add_argument("--model_out", default="qoe_iforest.joblib", help="Output model path")
+    ap.add_argument("--contamination", type=float, default=0.02, help="Expected anomaly fraction in training data")
+    args = ap.parse_args()
+
+    paths = sorted(glob.glob(args.reports_glob))
+    if not paths:
+        raise SystemExit("No report.json files matched.")
+
+    X_all = []
+    feature_names = None
+
+    for p in paths:
+        with open(p, "r", encoding="utf-8") as f:
+            r = json.load(f)
+
+        wf = r.get("window_features")
+        if not wf:
+            continue
+
+        if feature_names is None:
+            feature_names = wf["feature_names"]
+
+        for w in wf["windows"]:
+            X_all.append(np.array(w["x"], dtype=np.float32))
+
+    if not X_all:
+        raise SystemExit("No window features found in the provided reports.")
+
+    X = np.stack(X_all, axis=0)
+    model = train_isolation_forest(X, contamination=args.contamination)
+    save_model(model, args.model_out)
+
+    print(f"Trained on {X.shape[0]} windows, {X.shape[1]} features.")
+    print(f"Saved model: {args.model_out}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+Run it (example):
+
+```bash
+python train_qoe_model.py --reports_glob "good_runs/**/report.json" --model_out qoe_iforest.joblib --contamination 0.02
+```
+
+> Tip: “good_runs” should be streams you believe are mostly healthy.
+
+---
+
+## 5) Score a new file with the trained model
+
+Create `score_report.py`:
+
+```python
+import argparse
+import json
+import numpy as np
+
+from qoe_ai import load_model, score_windows, summarize_timeline
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("report_json", help="Path to report.json from a run")
+    ap.add_argument("--model", default="qoe_iforest.joblib", help="Trained model path")
+    ap.add_argument("--out", default=None, help="Write scored report to this path (default overwrites report_json)")
+    args = ap.parse_args()
+
+    with open(args.report_json, "r", encoding="utf-8") as f:
+        r = json.load(f)
+
+    wf = r.get("window_features")
+    if not wf:
+        raise SystemExit("This report has no window_features. Re-run the TS processing script with the window feature code.")
+
+    windows = [(w["start"], w["end"]) for w in wf["windows"]]
+    X = np.array([w["x"] for w in wf["windows"]], dtype=np.float32)
+
+    model = load_model(args.model)
+    anomaly_score, is_anomaly = score_windows(model, X)
+
+    # Attach scores
+    for i, w in enumerate(wf["windows"]):
+        w["anomaly_score"] = float(anomaly_score[i])
+        w["is_anomaly"] = bool(is_anomaly[i])
+
+    r["qoe_ai"] = summarize_timeline(windows, anomaly_score, is_anomaly, top_k=10)
+
+    out_path = args.out or args.report_json
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(r, f, indent=2)
+
+    print(f"Wrote scored report: {out_path}")
+    print(f"Incidents: {len(r['qoe_ai']['incidents'])}")
+    if r["qoe_ai"]["incidents"]:
+        print("First incident:", r["qoe_ai"]["incidents"][0])
+
+
+if __name__ == "__main__":
+    main()
+```
+
+Run:
+
+```bash
+python score_report.py out/report.json --model qoe_iforest.joblib
+```
+
+Now your `report.json` contains:
+
+* per-window anomaly scores
+* grouped incident ranges (e.g., 120s–160s)
+* top worst windows
+
+---
+
+## What you’ve got now (the “AI” part)
+
+* You’re no longer hardcoding thresholds.
+* You’re learning what “normal” looks like for your content/encoding style.
+* You get **time-localized** anomaly detection you can plot or alert on.
+
+---
+
+## Next upgrade (if you want it)
+
+The biggest jump in quality comes from adding **ffprobe-derived features** per window (bitrate, fps irregularity, PTS jitter), because it helps distinguish:
+
+* “video froze because the encoder stalled” vs
+* “video froze because packets arrived too late”
+
+If you say whether this is **recorded TS from an SRT contribution feed** (and roughly what encoders you use), I’ll add the ffprobe feature extraction and a simple root-cause classifier on top.

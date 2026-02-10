@@ -1,0 +1,135 @@
+{
+  "file": "test.ts",
+  "video_info": {
+    "duration": 30.5363,
+    "size": 37479680,
+    "bitrate": 9819049,
+    "format": "mpegts",
+    "video": {
+      "codec": "mpeg2video",
+      "width": 720,
+      "height": 576,
+      "fps": 25.0,
+      "bitrate": 0
+    },
+    "audio": {
+      "codec": "mp2",
+      "sample_rate": 48000,
+      "channels": 2,
+      "bitrate": 256000
+    }
+  },
+  "qoe_score": {
+    "score": 100.0,
+    "grade": "EXCELLENT",
+    "details": {
+      "freeze_impact_pct": 0.0,
+      "black_impact_pct": 0.0,
+      "silence_impact_pct": 0.0
+    }
+  },
+  "summary": {
+    "freeze": {
+      "count": 0,
+      "total_duration": 0.0,
+      "events": []
+    },
+    "black": {
+      "count": 0,
+      "total_duration": 0.0,
+      "events": []
+    },
+    "silence": {
+      "count": 0,
+      "total_duration": 0.0,
+      "events": []
+    }
+  },
+  "window_features": {
+    "window_s": 10.0,
+    "hop_s": 10.0,
+    "feature_names": [
+      "freeze_seconds",
+      "freeze_count",
+      "black_seconds",
+      "black_count",
+      "silence_seconds",
+      "silence_count",
+      "freeze_pct",
+      "black_pct",
+      "silence_pct",
+      "impair_seconds",
+      "impair_pct"
+    ],
+    "windows": [
+      {
+        "start": 0.0,
+        "end": 10.0,
+        "x": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "start": 10.0,
+        "end": 20.0,
+        "x": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "start": 20.0,
+        "end": 30.0,
+        "x": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "start": 30.0,
+        "end": 30.5363,
+        "x": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,11 @@
+# Video Quality Analysis with AI
+# Python 3.8+ required
+
+# Core ML dependencies
+numpy>=1.21.0
+scikit-learn>=1.0.0
+joblib>=1.1.0
+
+# Note: FFmpeg and FFprobe are required system dependencies
+# Install FFmpeg from: https://ffmpeg.org/download.html
+# Make sure ffmpeg and ffprobe are in your system PATH
